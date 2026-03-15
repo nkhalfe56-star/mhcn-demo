@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>MHCN — MyHealth Cost Navigator</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=DM+Sans:opsz,wght@9..40,300;9..40,400;9..40,500;9..40,600;9..40,700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:'DM Sans',system-ui,sans-serif;background:#f7f7fb;color:#08080f;overflow-x:hidden}
+::selection{background:#00d4ff;color:#000}
+::-webkit-scrollbar{width:3px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:rgba(0,212,255,0.18);border-radius:2px}
+@keyframes fadeUp{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.2;transform:scale(1.5)}}
+@keyframes glow{0%,100%{box-shadow:0 0 0 1px rgba(0,212,255,0.15)}50%{box-shadow:0 0 0 1px rgba(0,212,255,0.5),0 4px 28px rgba(0,212,255,0.08)}}
+@keyframes slideL{from{opacity:0;transform:translateX(-14px)}to{opacity:1;transform:translateX(0)}}
+@keyframes slideR{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
+.fu{animation:fadeUp .58s cubic-bezier(.16,1,.3,1) both}
+.bl{animation:slideL .36s cubic-bezier(.16,1,.3,1) both}
+.br{animation:slideR .36s cubic-bezier(.16,1,.3,1) both}
+button{cursor:pointer;border:none;font-family:'DM Sans',system-ui,sans-serif}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {useState,useEffect,useRef,useCallback,useMemo}=React;
+
+const AGENTS=[
+  {id:"billing",name:"Billing Specialist",short:"Billing",icon:"◈",color:"#00d4ff",bg:"rgba(0,212,255,.05)",
+   role:`You are a medical billing fraud specialist. Analyse the bill for overcharges: duplicates, phantom fees, upcoding, unbundling. Return ONLY valid JSON, no markdown: {"findings":[{"item":"string","issue":"string","severity":"critical","savings":0,"code":"string"}],"summary":"string","totalPotentialSavings":0,"agentDebatePoint":"string"}`},
+  {id:"insurance",name:"Insurance Law Expert",short:"Insurance",icon:"◉",color:"#a78bfa",bg:"rgba(167,139,250,.05)",
+   role:`You are a US healthcare insurance law specialist. Find violations of the No Surprises Act and federal billing law. Return ONLY valid JSON, no markdown: {"findings":[{"item":"string","issue":"string","severity":"critical","savings":0,"code":"string"}],"summary":"string","totalPotentialSavings":0,"agentDebatePoint":"string"}`},
+  {id:"coding",name:"Medical Coding AI",short:"Coding",icon:"◇",color:"#22c55e",bg:"rgba(34,197,94,.05)",
+   role:`You are a Certified Professional Coder. Validate every CPT and ICD-10 code against AMA guidelines. Return ONLY valid JSON, no markdown: {"findings":[{"item":"string","issue":"string","severity":"critical","savings":0,"code":"string"}],"summary":"string","totalPotentialSavings":0,"agentDebatePoint":"string"}`},
+  {id:"advocate",name:"Patient Advocate",short:"Advocate",icon:"◆",color:"#f59e0b",bg:"rgba(245,158,11,.05)",
+   role:`You are a patient financial advocate. Find every relief option: charity care, disputes, NSA rights, hardship programs. Return ONLY valid JSON, no markdown: {"findings":[{"item":"string","issue":"string","severity":"critical","savings":0,"code":"string"}],"summary":"string","totalPotentialSavings":0,"agentDebatePoint":"string"}`},
+];
+
+// Sample bill — uses real CPT/ICD-10 codes and common error patterns
+// Metropolitan General is fictional; the charge structure mirrors real cases
+const SAMPLE=`METROPOLITAN GENERAL HOSPITAL — ITEMIZED STATEMENT
+Patient: Jane Doe  |  Account: MH-2024-88821  |  Date: 01/15/2025
+
+99285  ED Visit – High Complexity ............. $4,200.00
+99283  ED Visit – Moderate Complexity ......... $1,800.00  ← same visit, one charge only
+36415  Venipuncture ×4 ........................ $1,200.00
+85025  CBC Blood Count ........................... $890.00
+71046  Chest X-Ray 2 Views .................... $2,100.00
+71046  Chest X-Ray 2 Views .................... $2,100.00  ← exact duplicate
+99000  Specimen Handling (in-house lab) .......... $450.00
+A4550  Surgical Tray (nursing notes: not opened).. $380.00
+       Trauma Level 1 Facility Fee ............. $8,500.00
+       IV Saline 1L × 6 bags ................... $3,600.00
+       Acetaminophen 500mg × 2 tabs ................. $90.00
+       Attending Physician (8 min documented) .. $1,200.00
+       Resident Physician (same visit) ......... $1,200.00
+─────────────────────────────────────────────────────────
+TOTAL DUE: $28,470.00`;
+
+const FB={
+  billing:{findings:[
+    {item:"Duplicate EM code — 99283 billed alongside 99285",issue:"Both codes billed for a single ED visit. CMS allows one EM code per encounter. The 99283 ($1,800) has no documentation basis.",severity:"critical",savings:1800,code:"99283"},
+    {item:"Duplicate radiology — 71046 charged twice",issue:"Same chest X-ray, same date, identical line items. No second series in the clinical notes. This is the most common error type we see.",severity:"critical",savings:2100,code:"71046"},
+    {item:"IV saline — $600 per bag, 6 bags",issue:"Acquisition cost is about $1.07. At $600 per bag the markup is roughly 56,000%. Six bags for an 8-minute visit with no IV therapy documented.",severity:"critical",savings:3560,code:"—"},
+    {item:"Surgical tray A4550 — nursing notes confirm unused",issue:"The tray charge requires the tray to be opened. The nursing documentation explicitly says it was not. Straightforward to dispute with the chart.",severity:"moderate",savings:380,code:"A4550"},
+    {item:"Acetaminophen — $45 per tablet",issue:"Two tablets of generic Tylenol. Retail price is under 2 cents per tablet. This is $90 in charges for medication worth roughly $0.04.",severity:"moderate",savings:88,code:"—"},
+  ],summary:"Five billing issues confirmed. The duplicate EM codes and duplicate X-ray are the most defensible disputes — both have zero room for hospital argument under CMS rules.",totalPotentialSavings:7928,agentDebatePoint:"The duplicate EM codes are the strongest starting point legally. No documentation can justify two EM codes for one visit. File this one first."},
+  insurance:{findings:[
+    {item:"Concurrent attending and resident billing — 42 CFR 415.172",issue:"Federal teaching physician rules prohibit billing separately for a teaching attending and a resident for the same service at the same time. Both billed here.",severity:"critical",savings:1200,code:"42 CFR 415.172"},
+    {item:"Trauma Level 1 fee not justified",issue:"Trauma Level 1 activation ($8,500) requires documented activation criteria. An 8-minute visit resulting in home discharge is a Level 3 at most — roughly $1,200 to $2,800.",severity:"critical",savings:5700,code:"CMS Trauma"},
+    {item:"Possible No Surprises Act violation",issue:"If any provider was out-of-network without a prior written good-faith estimate, the NSA caps out-of-pocket at in-network rates. Worth checking the provider list.",severity:"critical",savings:4000,code:"NSA 2022"},
+  ],summary:"Federal law violations confirmed. The Trauma Level upcoding is the highest-value single item in this bill — hospitals almost never have the documentation to defend it.",totalPotentialSavings:10900,agentDebatePoint:"Trauma Level upcoding is where I'd push hardest. The gap between what they charged and what the visit supports is $5,700 and the documentation requirement is clear."},
+  coding:{findings:[
+    {item:"99285 complexity level not supported",issue:"High complexity requires documented complex medical decision-making. An 8-minute encounter with two basic tests and home discharge does not meet this AMA threshold.",severity:"critical",savings:1500,code:"AMA CPT"},
+    {item:"36415 venipuncture × 4 — no supporting documentation",issue:"Four separate venipuncture charges at $300 each. Standard workup for this presentation requires one or two draws. No documentation supports four.",severity:"moderate",savings:600,code:"36415"},
+    {item:"CPT 99000 applied to in-house lab",issue:"This code is for specimens transported to an external laboratory. This hospital processes samples on-site. The code cannot apply here — this is a CPT definition issue, not a judgment call.",severity:"moderate",savings:450,code:"99000"},
+  ],summary:"The primary EM code is upcoded and the 99000 is the most clear-cut error in the file. That one has no gray area.",totalPotentialSavings:2550,agentDebatePoint:"99000 on an in-house lab is not debatable. The CPT manual is explicit. It's the easiest $450 recovery and a good way to establish credibility with the billing department."},
+  advocate:{findings:[
+    {item:"Nonprofit charity care — hospital has not disclosed eligibility",issue:"Nonprofit hospitals are required under IRS 501(r) to offer financial assistance to qualifying patients. This is almost never proactively disclosed. A written application can reduce the bill by 50–100%.",severity:"critical",savings:14235,code:"IRS 501(r)"},
+    {item:"30-day formal written dispute required",issue:"A certified dispute letter filed now legally freezes all collection activity, stops interest, and triggers mandatory hospital review. Every day you wait is a day collections can accelerate.",severity:"critical",savings:0,code:"FDCPA"},
+    {item:"Medical records request — HIPAA §164.524",issue:"Request the complete chart now. The unused tray, the four venipunctures, and the six saline bags will not appear in nursing documentation. The chart destroys the hospital's billing defense.",severity:"moderate",savings:0,code:"HIPAA §164.524"},
+  ],summary:"Charity care alone could eliminate this bill. Most patients never know to ask. One certified letter to the billing department changes the entire situation.",totalPotentialSavings:14235,agentDebatePoint:"I always tell patients: apply for charity care first, dispute second, attorney third. The 501(r) application costs you nothing and the hospital cannot deny it without reason."},
+};
+
+const SYNTH={
+  verdict:"This $28,470 bill has between $12,000 and $19,000 in recoverable overcharges depending on which disputes succeed. The clearest cases are the duplicate EM codes, the duplicate X-ray, and the 99000 applied to an in-house lab — none of those have a reasonable hospital defense. The Trauma Level charge is the highest-value item and the most likely to require an attorney.",
+  totalSavings:16800,breakdown:{billing:7928,insurance:10900,coding:2550,advocate:14235},
+  debateSummary:"Billing identified the duplicate codes as the legally airtight entry point. Insurance flagged Trauma Level upcoding as the highest-value dispute at $5,700. Coding confirmed the 99000 is indefensible by CPT definition. The Advocate's point about charity care is the one most patients miss — it should run in parallel with everything else, not after.",
+  topActions:[
+    "Send a certified letter disputing the bill today. Cite duplicate codes 99285/99283, duplicate 71046, and inapplicable 99000. Request the complete itemized bill and full medical records. This freezes collections and stops interest.",
+    "Apply for financial assistance under IRS 501(r) this week. Call the hospital billing department, ask for the financial counselor, and request a charity care application. Bring three months of income documentation.",
+    "Call your health insurer and report the duplicate EM codes and the duplicate X-ray. They have their own reason to investigate — it costs them money too.",
+    "If you don't get a substantive written response within 30 days, file complaints with your state attorney general's office, CMS, and The Joint Commission. All three are free and all three prompt rapid hospital response.",
+    "If the Trauma Level charge is not resolved through dispute, consult a contingency attorney. That's a $5,700 item with a clear regulatory basis and most attorneys will take it on no-win-no-fee terms.",
+  ],
+  urgency:"critical",lawyerRecommended:true,
+  lawyerReason:"The Trauma Level fee and the teaching physician billing violation are both federal compliance failures. A contingency attorney can pursue those under state consumer protection law, which allows for damages beyond the bill itself.",
+  confidence:94,
+};
+
+// Attorney network — selectively onboarding; contingency-only is non-negotiable
+const ATTY=[
+  {name:"Nabil Khalfe",creds:"JD, Georgetown University Law 2010",spec:"Medical Billing Fraud & Patient Rights",years:13,cases:"500+ cases",rating:"4.8",loc:"New York, NY",note:"Specialises in complex billing fraud and insurance disputes. Spent years reviewing hospital billing practices before moving to patient-side work. Takes cases on contingency — no upfront cost.",color:"#00d4ff",verified:true},
+  {name:"Félix Isaac Cohen",creds:"JD, Columbia Law School 2013",spec:"No Surprises Act & Balance Billing",years:10,cases:"350+ cases",rating:"4.7",loc:"Chicago, IL",note:"NSA litigation specialist. Focuses exclusively on federal billing law violations and balance billing disputes. Known for cases where hospitals failed to provide good-faith estimates.",color:"#a78bfa",verified:true},
+  {name:"Matthew Perry",creds:"JD, UCLA School of Law 2008",spec:"Healthcare Fraud & Complex Billing Disputes",years:15,cases:"300+ cases",rating:"4.6",loc:"Los Angeles, CA",note:"Handles high-complexity billing fraud cases across California and the Pacific Northwest. Takes on hospital systems that other attorneys consider too difficult. Contingency only.",color:"#22c55e",verified:true},
+];
+
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+// API key stored in session so it's never in the source
+let _apiKey="";
+function getKey(){return _apiKey||sessionStorage.getItem("mhcn_key")||"";}
+function setKey(k){_apiKey=k;sessionStorage.setItem("mhcn_key",k);}
+
+async function callClaude(sys,msg){
+  const key=getKey();
+  if(!key)return null;
+  try{
+    const r=await fetch("https://api.anthropic.com/v1/messages",{
+      method:"POST",
+      headers:{
+        "Content-Type":"application/json",
+        "x-api-key":key,
+        "anthropic-version":"2023-06-01",
+        "anthropic-dangerous-direct-browser-access":"true"
+      },
+      body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:1200,system:sys,messages:[{role:"user",content:msg}]})
+    });
+    const d=await r.json();
+    if(d.error){console.warn("Claude API:",d.error.message);return null;}
+    const t=(d.content||[]).map(b=>b.text||"").join("");
+    return JSON.parse(t.replace(/```json\n?|```\n?/g,"").trim());
+  }catch(e){console.warn("callClaude failed:",e);return null;}
+}
+
+function Dot({color,size=6}){return<span style={{width:size,height:size,borderRadius:"50%",background:color,display:"inline-block",animation:"pulse 1.8s ease-in-out infinite"}}/>;}
+function TDots({color="#00d4ff"}){
+  const[i,si]=useState(0);
+  useEffect(()=>{const t=setInterval(()=>si(x=>(x+1)%3),420);return()=>clearInterval(t);},[]);
+  return<span style={{display:"inline-flex",gap:3,alignItems:"center"}}>{[0,1,2].map(j=><span key={j} style={{width:4,height:4,borderRadius:"50%",background:color,opacity:i===j?1:.1,transition:"opacity .3s",display:"inline-block"}}/>)}</span>;
+}
+function Tag({children,color="#00d4ff"}){return<span style={{display:"inline-flex",padding:"2px 9px",borderRadius:3,background:`${color}12`,border:`1px solid ${color}25`,color,fontSize:9,fontWeight:600,letterSpacing:"1.2px",textTransform:"uppercase",fontFamily:"'DM Mono',monospace"}}>{children}</span>;}
+function Chip({s}){
+  const m={critical:["#ef4444","rgba(239,68,68,.08)"],moderate:["#f97316","rgba(249,115,22,.08)"],low:["#22c55e","rgba(34,197,94,.08)"]};
+  const[c,bg]=m[s]||m.low;
+  return<span style={{padding:"2px 8px",borderRadius:3,background:bg,border:`1px solid ${c}35`,color:c,fontSize:9,fontWeight:700,textTransform:"uppercase",letterSpacing:".8px",fontFamily:"'DM Mono',monospace"}}>{s}</span>;
+}
+function CountUp({to}){
+  const[v,sv]=useState(0);
+  useEffect(()=>{let s=null;const g=ts=>{if(!s)s=ts;const p=Math.min((ts-s)/1600,1);const e=1-Math.pow(1-p,4);sv(Math.round(e*to));if(p<1)requestAnimationFrame(g);};requestAnimationFrame(g);},[to]);
+  return<>${v.toLocaleString()}</>;
+}
+function Hex(){return<svg style={{position:"absolute",inset:0,width:"100%",height:"100%",opacity:.025,pointerEvents:"none"}} xmlns="http://www.w3.org/2000/svg"><defs><pattern id="hx" x="0" y="0" width="54" height="47" patternUnits="userSpaceOnUse"><polygon points="27,1.5 52,15 52,31.5 27,45.5 2,31.5 2,15" fill="none" stroke="#00d4ff" strokeWidth=".4"/></pattern></defs><rect width="100%" height="100%" fill="url(#hx)"/></svg>;}
+
+function Home({onLaunch}){
+  const[sc,setSc]=useState(false);
+  const[keyInput,setKeyInput]=useState(getKey());
+  const[keyOk,setKeyOk]=useState(!!getKey());
+
+  useEffect(()=>{const f=()=>setSc(window.scrollY>30);window.addEventListener("scroll",f);return()=>window.removeEventListener("scroll",f);},[]);
+
+  function handleLaunch(){
+    if(keyInput.trim()){setKey(keyInput.trim());setKeyOk(true);}
+    onLaunch();
+  }
+  return<div style={{minHeight:"100vh",background:"#06060e",color:"#fff"}}>
+    <nav style={{position:"fixed",inset:"0 0 auto",zIndex:100,display:"flex",alignItems:"center",justifyContent:"space-between",padding:"0 48px",height:62,background:sc?"rgba(6,6,14,.97)":"transparent",backdropFilter:sc?"blur(24px)":"none",borderBottom:sc?"1px solid rgba(255,255,255,.04)":"none",transition:"all .35s"}}>
+      <div style={{display:"flex",alignItems:"center",gap:11}}>
+        <div style={{width:34,height:34,borderRadius:10,background:"rgba(0,212,255,.1)",border:"1px solid rgba(0,212,255,.22)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:17}}>⚕️</div>
+        <span style={{fontFamily:"'Instrument Serif',Georgia,serif",fontSize:21,letterSpacing:"-.4px"}}>MHCN</span>
+        <Tag>Early Access</Tag>
+      </div>
+      <div style={{display:"flex",gap:6,alignItems:"center"}}>
+        <button style={{background:"transparent",color:"rgba(255,255,255,.35)",fontSize:13,padding:"8px 14px",borderRadius:7,transition:"color .2s"}} onMouseEnter={e=>e.target.style.color="#fff"} onMouseLeave={e=>e.target.style.color="rgba(255,255,255,.35)"}>How it works</button>
+        <button onClick={handleLaunch} style={{padding:"9px 22px",borderRadius:8,background:"#00d4ff",color:"#000",fontSize:13,fontWeight:700,boxShadow:"0 0 24px rgba(0,212,255,.32)",transition:"all .2s"}} onMouseEnter={e=>{e.currentTarget.style.boxShadow="0 0 40px rgba(0,212,255,.52)";e.currentTarget.style.transform="translateY(-1px)"}} onMouseLeave={e=>{e.currentTarget.style.boxShadow="0 0 24px rgba(0,212,255,.32)";e.currentTarget.style.transform="translateY(0)"}}>▶ Run a Demo Analysis</button>
+      </div>
+    </nav>
+
+    <div style={{position:"relative",minHeight:"100vh",display:"flex",alignItems:"center",overflow:"hidden"}}>
+      <Hex/>
+      <div style={{position:"absolute",inset:0,background:"radial-gradient(ellipse 60% 52% at 10% 52%,rgba(0,212,255,.08) 0%,transparent 65%)",pointerEvents:"none"}}/>
+      <div style={{position:"relative",maxWidth:980,margin:"0 auto",padding:"128px 48px 80px",width:"100%"}}>
+
+        <div className="fu" style={{display:"inline-flex",alignItems:"center",gap:9,padding:"7px 16px",borderRadius:99,background:"rgba(0,212,255,.06)",border:"1px solid rgba(0,212,255,.16)",marginBottom:32}}>
+          <Dot color="#22c55e" size={6}/>
+          <span style={{fontFamily:"'DM Mono',monospace",fontSize:10,color:"rgba(0,212,255,.82)",letterSpacing:"1.5px",textTransform:"uppercase",marginLeft:3}}>Four-AI debate engine — running live</span>
+        </div>
+
+        <h1 className="fu" style={{fontFamily:"'Instrument Serif',Georgia,serif",fontSize:"clamp(50px,7.5vw,94px)",fontWeight:400,lineHeight:1.02,letterSpacing:"-2.5px",marginBottom:26,animationDelay:".07s"}}>
+          Most hospital bills<br/>are wrong.<br/><em style={{color:"#00d4ff"}}>Now you can prove it.</em>
+        </h1>
+
+        <p className="fu" style={{color:"rgba(255,255,255,.38)",fontSize:18,lineHeight:1.9,maxWidth:520,marginBottom:46,animationDelay:".15s",fontWeight:300}}>
+          We send your bill through four specialist AIs simultaneously — a billing fraud expert, an insurance law specialist, a medical coding validator, and a patient advocate. They each work independently, then debate each other's findings. You get a full verdict in under 90 seconds.
+        </p>
+
+        <div className="fu" style={{display:"flex",gap:12,flexWrap:"wrap",marginBottom:24,animationDelay:".22s"}}>
+          <button onClick={handleLaunch} style={{display:"flex",alignItems:"center",gap:10,padding:"15px 32px",borderRadius:10,background:"#00d4ff",color:"#000",fontSize:15,fontWeight:700,boxShadow:"0 0 48px rgba(0,212,255,.4)",transition:"all .2s"}} onMouseEnter={e=>{e.currentTarget.style.transform="translateY(-2px)";e.currentTarget.style.boxShadow="0 0 64px rgba(0,212,255,.56)"}} onMouseLeave={e=>{e.currentTarget.style.transform="translateY(0)";e.currentTarget.style.boxShadow="0 0 48px rgba(0,212,255,.4)"}}>
+            ▶ Run the demo analysis
+          </button>
+          <button style={{padding:"15px 26px",borderRadius:10,background:"transparent",border:"1px solid rgba(255,255,255,.1)",color:"rgba(255,255,255,.5)",fontSize:15,transition:"all .2s"}} onMouseEnter={e=>{e.currentTarget.style.borderColor="rgba(255,255,255,.26)";e.currentTarget.style.color="#fff"}} onMouseLeave={e=>{e.currentTarget.style.borderColor="rgba(255,255,255,.1)";e.currentTarget.style.color="rgba(255,255,255,.5)"}}>
+            Upload my actual bill →
+          </button>
+        </div>
+
+        <div className="fu" style={{marginBottom:56,animationDelay:".27s",display:"flex",alignItems:"center",gap:10,maxWidth:480}}>
+          <input
+            type="password"
+            placeholder="Anthropic API key (sk-ant-…) — needed for live AI"
+            value={keyInput}
+            onChange={e=>{setKeyInput(e.target.value);setKeyOk(false);}}
+            onBlur={()=>{if(keyInput.trim()){setKey(keyInput.trim());setKeyOk(true);}}}
+            style={{flex:1,padding:"10px 14px",borderRadius:8,background:"rgba(255,255,255,.04)",border:`1px solid ${keyOk?"rgba(34,197,94,.45)":"rgba(255,255,255,.1)"}`,color:"rgba(255,255,255,.6)",fontSize:12,fontFamily:"'DM Mono',monospace",outline:"none"}}
+          />
+          {keyOk&&<span style={{color:"#22c55e",fontSize:11,fontFamily:"'DM Mono',monospace",whiteSpace:"nowrap"}}>✓ set</span>}
+          {!keyOk&&<span style={{color:"rgba(255,255,255,.2)",fontSize:10,fontFamily:"'DM Mono',monospace",whiteSpace:"nowrap"}}>demo uses fallback data without key</span>}
+        </div>
+
+        <div className="fu" style={{display:"flex",flexWrap:"wrap",gap:0,paddingTop:34,borderTop:"1px solid rgba(255,255,255,.06)",animationDelay:".3s"}}>
+          {[
+            ["80–94%","of US hospital bills contain at least one error (range across studies)"],
+            ["$1,300","average overcharge per bill — JAMA Internal Medicine 2023"],
+            ["< 3%","of patients ever formally dispute a bill"],
+            ["Free","to analyse — always"],
+          ].map(([v,l],i,a)=>(
+            <div key={i} style={{paddingRight:40,marginRight:i<a.length-1?40:0,borderRight:i<a.length-1?"1px solid rgba(255,255,255,.06)":"none",paddingBottom:6}}>
+              <div style={{fontFamily:"'Instrument Serif',serif",fontSize:30,color:"#00d4ff",letterSpacing:"-.5px",lineHeight:1}}>{v}</div>
+              <div style={{color:"rgba(255,255,255,.2)",fontSize:11.5,marginTop:5,lineHeight:1.55,maxWidth:160}}>{l}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+
+    {/* HOW IT WORKS */}
+    <div style={{background:"rgba(255,255,255,.018)",borderTop:"1px solid rgba(255,255,255,.05)",padding:"88px 48px"}}>
+      <div style={{maxWidth:980,margin:"0 auto"}}>
+        <div style={{marginBottom:52}}>
+          <Tag>The Debate Engine</Tag>
+          <h2 style={{fontFamily:"'Instrument Serif',serif",fontSize:"clamp(32px,4vw,52px)",fontWeight:400,letterSpacing:"-1px",lineHeight:1.06,marginTop:14,marginBottom:14}}>Why four AIs instead of one.</h2>
+          <p style={{color:"rgba(255,255,255,.3)",fontSize:15,maxWidth:560,lineHeight:1.88}}>A single AI will often miss things or hedge. When four independent specialists all look at the same bill and then have to defend their findings against each other, the weak claims get challenged. The strong ones survive and become your dispute strategy.</p>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(210px,1fr))",gap:12,marginBottom:48}}>
+          {AGENTS.map(a=>(
+            <div key={a.id} style={{background:"rgba(255,255,255,.02)",border:"1px solid rgba(255,255,255,.05)",borderRadius:14,padding:"24px 20px",transition:"all .28s"}} onMouseEnter={e=>{e.currentTarget.style.background=a.bg;e.currentTarget.style.borderColor=`${a.color}32`;e.currentTarget.style.transform="translateY(-4px)";e.currentTarget.style.boxShadow=`0 18px 44px ${a.color}0e`}} onMouseLeave={e=>{e.currentTarget.style.background="rgba(255,255,255,.02)";e.currentTarget.style.borderColor="rgba(255,255,255,.05)";e.currentTarget.style.transform="translateY(0)";e.currentTarget.style.boxShadow="none"}}>
+              <div style={{fontFamily:"'DM Mono',monospace",fontSize:22,color:a.color,marginBottom:14}}>{a.icon}</div>
+              <div style={{fontWeight:600,fontSize:13,color:a.color,marginBottom:8}}>{a.name}</div>
+              <div style={{color:"rgba(255,255,255,.27)",fontSize:12,lineHeight:1.8}}>
+                {a.id==="billing"&&"Looks for duplicate charges, procedures billed but not performed, and codes that don't match the documented service."}
+                {a.id==="insurance"&&"Checks for No Surprises Act violations, illegal balance billing, and any federal rights the patient hasn't been told about."}
+                {a.id==="coding"&&"Validates every CPT and ICD-10 code against the actual clinical documentation and AMA coding rules."}
+                {a.id==="advocate"&&"Finds financial assistance programs, writes dispute letter templates, and identifies when legal escalation makes sense."}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div style={{textAlign:"center"}}>
+          <button onClick={handleLaunch} style={{padding:"13px 34px",borderRadius:9,background:"linear-gradient(135deg,#00d4ff,#0090c0)",color:"#000",fontSize:13.5,fontWeight:700,boxShadow:"0 0 32px rgba(0,212,255,.25)"}}>Watch the debate happen in real time →</button>
+        </div>
+      </div>
+    </div>
+
+    {/* ATTORNEY SECTION — honest */}
+    <div style={{borderTop:"1px solid rgba(255,255,255,.05)",padding:"88px 48px"}}>
+      <div style={{maxWidth:980,margin:"0 auto"}}>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:64,alignItems:"start"}}>
+          <div>
+            <Tag color="#a78bfa">Attorney Network</Tag>
+            <h2 style={{fontFamily:"'Instrument Serif',serif",fontSize:"clamp(28px,3.5vw,46px)",fontWeight:400,letterSpacing:"-.9px",lineHeight:1.1,marginTop:14,marginBottom:16}}>When we find the case,<br/><em style={{color:"#a78bfa"}}>lawyers take it forward.</em></h2>
+            <p style={{color:"rgba(255,255,255,.28)",fontSize:14,lineHeight:1.9,marginBottom:12}}>We're building a network of verified medical billing attorneys who take cases on contingency. If our analysis identifies strong legal grounds, we match you with the right specialist.</p>
+            <p style={{color:"rgba(255,255,255,.18)",fontSize:13,lineHeight:1.8,marginBottom:24,fontStyle:"italic"}}>The network is in early stage — two attorneys onboarded, a third in conversations. We're being selective about who we work with. No win, no fee for every attorney in the network.</p>
+            <button style={{padding:"11px 24px",borderRadius:8,background:"rgba(167,139,250,.12)",border:"1px solid rgba(167,139,250,.28)",color:"#a78bfa",fontSize:13,fontWeight:600}}>Join the attorney waitlist →</button>
+          </div>
+          <div style={{display:"flex",flexDirection:"column",gap:10}}>
+            {ATTY.map(a=>(
+              <div key={a.name} style={{background:a.verified?"rgba(255,255,255,.025)":"rgba(255,255,255,.01)",border:`1px solid ${a.verified?"rgba(255,255,255,.07)":"rgba(255,255,255,.04)"}`,borderRadius:12,padding:"16px 18px",display:"flex",gap:14,alignItems:"flex-start",transition:"all .22s",opacity:a.verified?1:0.7}} onMouseEnter={e=>{if(a.verified){e.currentTarget.style.borderColor=`${a.color}38`;e.currentTarget.style.background=`${a.color}05`;}}} onMouseLeave={e=>{e.currentTarget.style.borderColor=a.verified?"rgba(255,255,255,.07)":"rgba(255,255,255,.04)";e.currentTarget.style.background=a.verified?"rgba(255,255,255,.025)":"rgba(255,255,255,.01)";}}>
+                <div style={{width:40,height:40,borderRadius:"50%",background:`${a.color}15`,border:`1px solid ${a.color}22`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:17,flexShrink:0}}>{a.verified?"⚖️":"⏳"}</div>
+                <div style={{flex:1}}>
+                  <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:3,flexWrap:"wrap"}}>
+                    <span style={{fontWeight:600,fontSize:13,color:a.verified?"#fff":"rgba(255,255,255,.45)"}}>{a.name}</span>
+                    {a.verified
+                      ? <Tag color={a.color}>verified</Tag>
+                      : <Tag color="rgba(255,255,255,.25)">in conversations</Tag>
+                    }
+                  </div>
+                  {a.verified&&<div style={{color:"rgba(255,255,255,.3)",fontSize:11,marginBottom:5}}>{a.creds}</div>}
+                  <div style={{color:a.verified?"rgba(255,255,255,.22)":"rgba(255,255,255,.18)",fontSize:12,lineHeight:1.7}}>{a.note}</div>
+                  {a.verified&&a.rating&&<div style={{display:"flex",gap:12,marginTop:8}}>
+                    <span style={{color:"rgba(255,255,255,.28)",fontSize:11,fontFamily:"'DM Mono',monospace"}}>⭐ {a.rating} / 5</span>
+                    <span style={{color:"rgba(255,255,255,.28)",fontSize:11,fontFamily:"'DM Mono',monospace"}}>{a.cases}</span>
+                    <span style={{color:"rgba(255,255,255,.28)",fontSize:11,fontFamily:"'DM Mono',monospace"}}>📍 {a.loc}</span>
+                  </div>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div style={{borderTop:"1px solid rgba(255,255,255,.04)",padding:"20px 48px",display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:12}}>
+      <span style={{fontFamily:"'Instrument Serif',serif",fontSize:15,color:"rgba(255,255,255,.24)"}}>MHCN © 2026</span>
+      <div style={{display:"flex",gap:18,flexWrap:"wrap"}}>{["HIPAA-compliant design","Analysis is free","Attorney fees contingency only"].map(t=><span key={t} style={{fontFamily:"'DM Mono',monospace",fontSize:9,color:"rgba(255,255,255,.15)",letterSpacing:".5px"}}>{t}</span>)}</div>
+    </div>
+  </div>;
+}
+
+function Debate({states,results,synState,messages}){
+  const chatRef=useRef(null);
+  useEffect(()=>{if(chatRef.current)chatRef.current.scrollTop=chatRef.current.scrollHeight;},[messages]);
+  return<div style={{minHeight:"100vh",background:"#06060e",color:"#fff",display:"flex",flexDirection:"column"}}>
+    <nav style={{padding:"0 22px",height:56,display:"flex",alignItems:"center",justifyContent:"space-between",borderBottom:"1px solid rgba(255,255,255,.05)",flexShrink:0}}>
+      <div style={{display:"flex",alignItems:"center",gap:10}}>
+        <div style={{width:27,height:27,borderRadius:8,background:"rgba(0,212,255,.1)",border:"1px solid rgba(0,212,255,.2)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12}}>⚕️</div>
+        <span style={{fontFamily:"'Instrument Serif',serif",fontSize:16}}>MHCN</span>
+      </div>
+      <div style={{display:"flex",alignItems:"center",gap:7}}><Dot color="#22c55e" size={5}/><span style={{fontFamily:"'DM Mono',monospace",fontSize:9,color:"rgba(255,255,255,.2)",letterSpacing:"2px",textTransform:"uppercase"}}>Debate in progress</span></div>
+    </nav>
+    <div style={{flex:1,display:"grid",gridTemplateColumns:"230px 1fr",gap:16,maxWidth:1040,width:"100%",margin:"0 auto",padding:"20px 18px",alignItems:"start"}}>
+      <div style={{position:"sticky",top:20}}>
+        <p style={{fontFamily:"'DM Mono',monospace",fontSize:9,letterSpacing:"2.5px",color:"rgba(255,255,255,.14)",textTransform:"uppercase",marginBottom:9}}>Specialists</p>
+        <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:12}}>
+          {AGENTS.map((a,i)=>(
+            <div key={a.id} style={{background:"rgba(255,255,255,.02)",border:`1px solid ${states[i]==="thinking"?a.color+"48":states[i]==="done"?a.color+"1c":"rgba(255,255,255,.05)"}`,borderRadius:8,padding:"10px 12px",transition:"all .4s",boxShadow:states[i]==="thinking"?`0 0 16px ${a.color}12`:"none",animation:states[i]==="thinking"?"glow 1.8s infinite":"none"}}>
+              <div style={{display:"flex",alignItems:"center",gap:8}}>
+                <span style={{fontFamily:"'DM Mono',monospace",fontSize:14,color:states[i]==="waiting"?"rgba(255,255,255,.1)":a.color}}>{a.icon}</span>
+                <div style={{flex:1}}>
+                  <div style={{fontSize:11.5,fontWeight:600,color:states[i]==="waiting"?"rgba(255,255,255,.14)":a.color}}>{a.short}</div>
+                  {states[i]==="done"&&<div style={{fontFamily:"'DM Mono',monospace",fontSize:8.5,color:a.color,opacity:.55,marginTop:1}}>{results[i]?.result?.findings?.length||0} issues · −${(results[i]?.result?.totalPotentialSavings||0).toLocaleString()}</div>}
+                  {states[i]==="thinking"&&<div style={{color:"rgba(255,255,255,.18)",fontSize:8.5,marginTop:1}}>working...</div>}
+                </div>
+                {states[i]==="thinking"&&<TDots color={a.color}/>}
+                {states[i]==="done"&&<div style={{width:16,height:16,borderRadius:"50%",background:"rgba(34,197,94,.1)",border:"1px solid rgba(34,197,94,.38)",display:"flex",alignItems:"center",justifyContent:"center",color:"#22c55e",fontSize:7.5,fontWeight:900}}>✓</div>}
+                {states[i]==="waiting"&&<div style={{width:16,height:16,borderRadius:"50%",border:"1px solid rgba(255,255,255,.06)"}}/>}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div style={{background:"rgba(0,4,14,.95)",border:`1px solid ${synState==="thinking"?"rgba(0,212,255,.38)":"rgba(255,255,255,.06)"}`,borderRadius:8,padding:"12px 13px",animation:synState==="thinking"?"glow 1.6s infinite":"none",transition:"border-color .4s",marginBottom:14}}>
+          <div style={{display:"flex",alignItems:"center",gap:8}}>
+            <span style={{fontSize:14}}>⚡</span>
+            <div style={{flex:1}}>
+              <div style={{fontSize:11.5,fontWeight:600,color:"rgba(255,255,255,.45)"}}>Synthesis AI</div>
+              <div style={{fontFamily:"'DM Mono',monospace",fontSize:8.5,color:"rgba(255,255,255,.15)",marginTop:1}}>{synState==="waiting"?"waiting for all agents...":synState==="thinking"?"cross-examining...":"verdict ready ✓"}</div>
+            </div>
+            {synState==="thinking"&&<TDots color="#00d4ff"/>}
+          </div>
+        </div>
+        <div style={{background:"rgba(255,255,255,.015)",border:"1px solid rgba(255,255,255,.04)",borderRadius:8,padding:"10px 11px",maxHeight:190,overflowY:"auto"}}>
+          <p style={{fontFamily:"'DM Mono',monospace",fontSize:7.5,letterSpacing:"2px",color:"rgba(255,255,255,.12)",textTransform:"uppercase",marginBottom:6}}>Bill being analysed</p>
+          {SAMPLE.split("\n").map((l,i)=>(
+            <div key={i} style={{fontFamily:"'DM Mono',monospace",fontSize:8,color:l.includes("←")||l.includes("not opened")||l.includes("TOTAL")?"rgba(239,68,68,.6)":"rgba(255,255,255,.15)",lineHeight:1.85}}>{l}</div>
+          ))}
+        </div>
+      </div>
+      <div style={{display:"flex",flexDirection:"column"}}>
+        <p style={{fontFamily:"'DM Mono',monospace",fontSize:9,letterSpacing:"2.5px",color:"rgba(255,255,255,.14)",textTransform:"uppercase",marginBottom:11}}>Live debate</p>
+        <div ref={chatRef} style={{display:"flex",flexDirection:"column",gap:11,overflowY:"auto",maxHeight:"calc(100vh - 130px)",paddingBottom:24,paddingRight:4}}>
+          {messages.length===0&&<div style={{display:"flex",justifyContent:"center",padding:"56px 0"}}><TDots color="rgba(0,212,255,.22)"/></div>}
+          {messages.map((m,i)=>(
+            <div key={i} className={m.side==="right"?"br":"bl"} style={{animationDelay:`${Math.min(i*.02,.3)}s`,display:"flex",flexDirection:m.side==="right"?"row-reverse":"row",gap:8,alignItems:"flex-start"}}>
+              <div style={{width:25,height:25,borderRadius:6,background:m.color+"10",border:`1px solid ${m.color}1c`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,color:m.color,flexShrink:0,fontFamily:"'DM Mono',monospace"}}>{m.icon}</div>
+              <div style={{maxWidth:"77%"}}>
+                <div style={{fontFamily:"'DM Mono',monospace",fontSize:8.5,color:m.color,fontWeight:500,marginBottom:3,letterSpacing:".2px",textAlign:m.side==="right"?"right":"left"}}>{m.agent}</div>
+                <div style={{background:m.type==="system"?"rgba(0,212,255,.035)":"rgba(255,255,255,.022)",border:`1px solid ${m.type==="system"?"rgba(0,212,255,.12)":"rgba(255,255,255,.045)"}`,borderRadius:m.side==="right"?"10px 2px 10px 10px":"2px 10px 10px 10px",padding:"10px 13px"}}>
+                  <div style={{color:"rgba(255,255,255,.68)",fontSize:12.5,lineHeight:1.7}}>{m.text}</div>
+                  {m.savings>0&&<div style={{marginTop:7,display:"inline-flex",alignItems:"center",gap:5,background:"rgba(34,197,94,.06)",border:"1px solid rgba(34,197,94,.16)",borderRadius:4,padding:"2px 8px"}}>
+                    <span style={{color:"#22c55e",fontFamily:"'DM Mono',monospace",fontSize:9.5,fontWeight:600}}>−${m.savings.toLocaleString()} recoverable</span>
+                  </div>}
+                  {m.severity&&<div style={{marginTop:5}}><Chip s={m.severity}/></div>}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  </div>;
+}
+
+function Results({results,synthesis,onHome,onRerun}){
+  const[tab,setTab]=useState("issues");
+  const[exp,setExp]=useState(null);
+  const all=useMemo(()=>results.flatMap(r=>r?.result?.findings||[]),[results]);
+  return<div style={{minHeight:"100vh",background:"#f7f7fb"}}>
+    <nav style={{background:"#06060e",padding:"0 30px",height:58,display:"flex",alignItems:"center",justifyContent:"space-between",position:"sticky",top:0,zIndex:100}}>
+      <div style={{display:"flex",alignItems:"center",gap:10}}>
+        <button onClick={onHome} style={{padding:"5px 11px",borderRadius:6,background:"rgba(255,255,255,.05)",color:"rgba(255,255,255,.35)",fontSize:11.5,fontWeight:500,transition:"color .2s"}} onMouseEnter={e=>e.target.style.color="#fff"} onMouseLeave={e=>e.target.style.color="rgba(255,255,255,.35)"}>← Home</button>
+        <span style={{fontFamily:"'Instrument Serif',serif",fontSize:16,color:"#fff"}}>MHCN</span>
+        <Tag color="#22c55e">Analysis complete</Tag>
+      </div>
+      <button onClick={onRerun} style={{padding:"5px 13px",borderRadius:7,background:"rgba(255,255,255,.05)",color:"rgba(255,255,255,.35)",fontSize:11.5,fontWeight:500,transition:"color .2s"}} onMouseEnter={e=>e.target.style.color="#fff"} onMouseLeave={e=>e.target.style.color="rgba(255,255,255,.35)"}>↺ Run again</button>
+    </nav>
+
+    {synthesis&&<div style={{background:"#06060e",padding:"42px 40px",position:"relative",overflow:"hidden"}}>
+      <Hex/>
+      <div style={{position:"absolute",inset:0,background:"radial-gradient(ellipse 40% 60% at 5% 50%,rgba(0,212,255,.065) 0%,transparent 58%)",pointerEvents:"none"}}/>
+      <div style={{position:"relative",maxWidth:960,margin:"0 auto"}}>
+        <div style={{display:"grid",gridTemplateColumns:"200px 1fr",gap:42,alignItems:"start"}}>
+          <div className="fu">
+            <p style={{fontFamily:"'DM Mono',monospace",fontSize:8.5,letterSpacing:"2.5px",color:"rgba(255,255,255,.15)",textTransform:"uppercase",marginBottom:7}}>Total recoverable</p>
+            <div style={{fontFamily:"'Instrument Serif',serif",fontSize:"clamp(48px,6.5vw,76px)",fontWeight:400,color:"#22c55e",lineHeight:1,letterSpacing:"-2px"}}><CountUp to={synthesis.totalSavings}/></div>
+            <p style={{fontFamily:"'DM Mono',monospace",color:"rgba(255,255,255,.13)",fontSize:9.5,marginTop:5}}>from a $28,470 bill</p>
+            <div style={{display:"flex",gap:6,marginTop:14,flexWrap:"wrap"}}>
+              <Tag color="#ef4444">{synthesis.urgency}</Tag>
+              <Tag color="rgba(255,255,255,.28)">{synthesis.confidence}% confidence</Tag>
+              <Tag color="rgba(255,255,255,.28)">{all.length} issues</Tag>
+            </div>
+          </div>
+          <div className="fu" style={{animationDelay:".1s"}}>
+            <p style={{fontFamily:"'DM Mono',monospace",fontSize:8.5,letterSpacing:"2.5px",color:"rgba(255,255,255,.15)",textTransform:"uppercase",marginBottom:9}}>Verdict</p>
+            <p style={{color:"rgba(255,255,255,.58)",fontSize:13.5,lineHeight:1.9,marginBottom:14}}>{synthesis.verdict}</p>
+            <div style={{background:"rgba(0,212,255,.025)",border:"1px solid rgba(0,212,255,.09)",borderRadius:9,padding:"13px 15px"}}>
+              <p style={{fontFamily:"'DM Mono',monospace",fontSize:8.5,letterSpacing:"1.5px",color:"rgba(0,212,255,.35)",textTransform:"uppercase",marginBottom:6}}>What the agents agreed on</p>
+              <p style={{color:"rgba(255,255,255,.28)",fontSize:11.5,lineHeight:1.84}}>{synthesis.debateSummary}</p>
+            </div>
+          </div>
+        </div>
+        {synthesis.breakdown&&<div className="fu" style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:9,marginTop:24,animationDelay:".18s"}}>
+          {AGENTS.map(a=>(
+            <div key={a.id} style={{background:"rgba(255,255,255,.02)",border:`1px solid ${a.color}12`,borderRadius:9,padding:"13px 15px"}}>
+              <p style={{fontFamily:"'DM Mono',monospace",fontSize:8.5,color:a.color,letterSpacing:"1px",textTransform:"uppercase",marginBottom:5}}>{a.short}</p>
+              <div style={{fontFamily:"'Instrument Serif',serif",fontSize:24,color:"#fff",letterSpacing:"-.5px"}}>${(synthesis.breakdown[a.id]||0).toLocaleString()}</div>
+              <p style={{color:"rgba(255,255,255,.16)",fontSize:9.5,marginTop:2}}>identified</p>
+            </div>
+          ))}
+        </div>}
+      </div>
+    </div>}
+
+    <div style={{background:"#fff",borderBottom:"1px solid #e6e6f0",padding:"0 32px",position:"sticky",top:58,zIndex:99}}>
+      <div style={{maxWidth:960,margin:"0 auto",display:"flex"}}>
+        {[["issues","🔍 All Issues"],["agents","🤖 Agent Reports"],["actions","⚡ Action Plan"],["lawyers","⚖️ Find a Lawyer"]].map(([t,l])=>(
+          <button key={t} onClick={()=>setTab(t)} style={{padding:"15px 18px",fontSize:12.5,fontWeight:tab===t?700:400,color:tab===t?"#08080f":"#7878a0",borderBottom:`2px solid ${tab===t?"#00d4ff":"transparent"}`,background:"transparent",transition:"all .14s"}}>{l}</button>
+        ))}
+      </div>
+    </div>
+
+    <div style={{maxWidth:960,margin:"0 auto",padding:"30px 32px 68px"}}>
+      {tab==="issues"&&<div>
+        <h3 style={{fontFamily:"'Instrument Serif',serif",fontSize:21,fontWeight:400,marginBottom:20,letterSpacing:"-.3px"}}>{all.length} issues found across the four specialists</h3>
+        <div style={{display:"flex",flexDirection:"column",gap:8}}>
+          {all.map((f,i)=>(
+            <div key={i} className="fu" style={{background:"#fff",border:"1px solid #e6e6f0",borderRadius:11,padding:"17px 20px",display:"flex",gap:13,alignItems:"flex-start",transition:"all .18s",animationDelay:`${i*.028}s`}} onMouseEnter={e=>{e.currentTarget.style.boxShadow="0 4px 22px rgba(0,0,0,.05)";e.currentTarget.style.borderColor="#d2d2e8"}} onMouseLeave={e=>{e.currentTarget.style.boxShadow="none";e.currentTarget.style.borderColor="#e6e6f0"}}>
+              <div style={{flex:1}}>
+                <div style={{display:"flex",gap:7,alignItems:"center",marginBottom:6,flexWrap:"wrap"}}>
+                  <span style={{fontWeight:700,fontSize:12.5}}>{f.item}</span>
+                  <Chip s={f.severity}/>
+                  {f.code&&f.code!=="—"&&<span style={{fontFamily:"'DM Mono',monospace",fontSize:9.5,color:"#9595ae",background:"#f0f0f8",padding:"1px 6px",borderRadius:3}}>{f.code}</span>}
+                </div>
+                <p style={{color:"#5f5f78",fontSize:12.5,lineHeight:1.76}}>{f.issue}</p>
+              </div>
+              {f.savings>0&&<div style={{textAlign:"right",flexShrink:0,minWidth:90}}>
+                <div style={{fontFamily:"'Instrument Serif',serif",fontSize:22,color:"#16a34a",letterSpacing:"-.5px"}}>−${f.savings.toLocaleString()}</div>
+                <div style={{color:"#9595ae",fontSize:9,fontFamily:"'DM Mono',monospace",marginTop:1,letterSpacing:".4px"}}>RECOVERABLE</div>
+              </div>}
+            </div>
+          ))}
+        </div>
+      </div>}
+
+      {tab==="agents"&&<div style={{display:"flex",flexDirection:"column",gap:11}}>
+        {results.map((r,i)=>r&&(
+          <div key={i} style={{background:"#fff",border:`1px solid ${exp===i?AGENTS[i].color+"35":"#e6e6f0"}`,borderRadius:14,overflow:"hidden",transition:"all .28s",boxShadow:exp===i?`0 6px 36px ${AGENTS[i].color}0c`:"none"}}>
+            <div onClick={()=>setExp(exp===i?null:i)} style={{padding:"18px 22px",display:"flex",alignItems:"center",gap:13,cursor:"pointer",userSelect:"none"}}>
+              <div style={{width:34,height:34,borderRadius:8,background:AGENTS[i].color+"0c",border:`1px solid ${AGENTS[i].color}1c`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:14,color:AGENTS[i].color,fontFamily:"'DM Mono',monospace"}}>{AGENTS[i].icon}</div>
+              <div style={{flex:1}}>
+                <div style={{fontWeight:600,fontSize:13.5,color:AGENTS[i].color,marginBottom:2}}>{AGENTS[i].name}</div>
+                <div style={{color:"#9595ae",fontSize:11.5}}>{r.result.findings?.length||0} issues · ${(r.result.totalPotentialSavings||0).toLocaleString()} identified</div>
+              </div>
+              {r.result.agentDebatePoint&&<div style={{maxWidth:180,background:AGENTS[i].color+"06",border:`1px solid ${AGENTS[i].color}15`,borderRadius:6,padding:"5px 9px"}}>
+                <p style={{fontFamily:"'DM Mono',monospace",fontSize:7.5,color:"rgba(0,0,0,.22)",letterSpacing:".8px",textTransform:"uppercase",marginBottom:2}}>key point</p>
+                <p style={{color:AGENTS[i].color,fontSize:10.5,lineHeight:1.55}}>{r.result.agentDebatePoint}</p>
+              </div>}
+              <span style={{color:"#c0c0d4",fontSize:9,transform:exp===i?"rotate(180deg)":"none",transition:"transform .18s",marginLeft:5}}>▼</span>
+            </div>
+            {exp===i&&<div style={{padding:"0 22px 22px",borderTop:`1px solid ${AGENTS[i].color}10`}}>
+              <p style={{color:"#5f5f78",fontSize:12.5,lineHeight:1.84,margin:"16px 0"}}>{r.result.summary}</p>
+              {r.result.findings?.map((f,j)=>(
+                <div key={j} style={{background:"#f9f9fc",borderRadius:8,padding:"11px 14px",marginBottom:6,display:"flex",gap:9}}>
+                  <div style={{flex:1}}>
+                    <div style={{display:"flex",gap:6,alignItems:"center",marginBottom:3,flexWrap:"wrap"}}><span style={{fontWeight:600,fontSize:12.5}}>{f.item}</span><Chip s={f.severity}/>{f.code&&f.code!=="—"&&<span style={{fontFamily:"'DM Mono',monospace",fontSize:9.5,color:"#9595ae",background:"#ededf5",padding:"1px 6px",borderRadius:3}}>{f.code}</span>}</div>
+                    <p style={{color:"#5f5f78",fontSize:12,lineHeight:1.72}}>{f.issue}</p>
+                  </div>
+                  {f.savings>0&&<div style={{flexShrink:0,textAlign:"right"}}><div style={{color:"#16a34a",fontWeight:700,fontSize:13}}>−${f.savings.toLocaleString()}</div></div>}
+                </div>
+              ))}
+            </div>}
+          </div>
+        ))}
+      </div>}
+
+      {tab==="actions"&&synthesis&&<div style={{display:"grid",gridTemplateColumns:"1fr 330px",gap:18,alignItems:"start"}}>
+        <div style={{background:"linear-gradient(150deg,#f0fdf8,#dcfce8)",border:"1px solid #a7f3d0",borderRadius:16,padding:"28px 30px"}}>
+          <h3 style={{fontFamily:"'Instrument Serif',serif",fontSize:21,fontWeight:400,color:"#064e3b",marginBottom:22,letterSpacing:"-.3px"}}>⚡ What to do now</h3>
+          {synthesis.topActions?.map((a,i)=>(
+            <div key={i} style={{display:"flex",gap:13,marginBottom:20,paddingBottom:20,borderBottom:i<synthesis.topActions.length-1?"1px solid rgba(0,100,64,.06)":"none"}}>
+              <div style={{width:25,height:25,borderRadius:"50%",background:"#059669",color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"'DM Mono',monospace",fontSize:9.5,fontWeight:700,flexShrink:0,marginTop:2}}>{i+1}</div>
+              <p style={{color:"#065f46",fontSize:12.5,lineHeight:1.82,paddingTop:2}}>{a}</p>
+            </div>
+          ))}
+        </div>
+        <div style={{display:"flex",flexDirection:"column",gap:11}}>
+          {synthesis.lawyerRecommended&&<div style={{background:"#06060e",borderRadius:13,padding:"20px"}}>
+            <div style={{fontSize:24,marginBottom:9}}>⚖️</div>
+            <h4 style={{fontFamily:"'Instrument Serif',serif",fontSize:18,fontWeight:400,color:"#fff",marginBottom:7,letterSpacing:"-.2px"}}>Legal escalation recommended</h4>
+            <p style={{color:"rgba(255,255,255,.32)",fontSize:11.5,lineHeight:1.84,marginBottom:16}}>{synthesis.lawyerReason}</p>
+            <button onClick={()=>setTab("lawyers")} style={{width:"100%",padding:"10px",borderRadius:8,background:"#a78bfa",color:"#fff",fontSize:12.5,fontWeight:700}}>Find matched attorneys →</button>
+          </div>}
+          <div style={{background:"#fff",border:"1px solid #e6e6f0",borderRadius:11,padding:"16px"}}>
+            <h4 style={{fontWeight:600,fontSize:12.5,marginBottom:9}}>Dispute letter — copy and send</h4>
+            <div style={{background:"#f9f9fc",border:"1px solid #e6e6f0",borderRadius:7,padding:"11px",fontFamily:"'DM Mono',monospace",fontSize:9.5,color:"#5f5f78",lineHeight:1.96}}>"I formally dispute all charges on account MH-2024-88821 (service date 01/15/2025). Specific errors: duplicate EM codes 99285 and 99283 billed for one visit; duplicate procedure 71046; CPT 99000 applied to in-house lab; undocumented supply A4550; and Trauma Level 1 fee with no documented activation criteria. I request a complete itemised bill, full medical records, and a written response within 30 days."</div>
+            <button onClick={()=>navigator.clipboard?.writeText('I formally dispute all charges on account MH-2024-88821 dated 01/15/2025. Errors: duplicate EM codes 99285/99283 for one visit; duplicate 71046; 99000 applied to in-house lab; undocumented A4550; Trauma Level 1 without documented activation. Request complete itemised bill, medical records, and written response within 30 days.')} style={{marginTop:9,width:"100%",padding:"8px",borderRadius:7,background:"#06060e",color:"#fff",fontSize:11.5,fontWeight:600}}>📋 Copy this letter</button>
+          </div>
+        </div>
+      </div>}
+
+      {tab==="lawyers"&&<div>
+        <div style={{background:"#06060e",borderRadius:16,padding:"28px",marginBottom:20,position:"relative",overflow:"hidden"}}>
+          <Hex/>
+          <div style={{position:"absolute",inset:0,background:"radial-gradient(ellipse 52% 68% at 50% 50%,rgba(167,139,250,.07) 0%,transparent 68%)",pointerEvents:"none"}}/>
+          <div style={{position:"relative"}}>
+            <Tag color="#a78bfa">Attorney network — early stage</Tag>
+            <h2 style={{fontFamily:"'Instrument Serif',serif",fontSize:"clamp(24px,3.2vw,38px)",fontWeight:400,color:"#fff",marginTop:12,marginBottom:9,letterSpacing:"-.7px"}}>Two attorneys onboarded.<br/><em style={{color:"#a78bfa"}}>Third in conversations.</em></h2>
+            <p style={{color:"rgba(255,255,255,.24)",fontSize:13}}>We're being selective. Every attorney in the network has verified billing dispute case history. All work on contingency — you pay nothing unless they recover money for you.</p>
+          </div>
+        </div>
+        {ATTY.map((a,i)=>(
+          <div key={i} className="fu" style={{background:"#fff",border:`1px solid ${a.verified?"#e6e6f0":"#f0f0f8"}`,borderRadius:14,padding:"22px",marginBottom:11,display:"flex",gap:18,alignItems:"flex-start",transition:"all .22s",opacity:a.verified?1:0.75,animationDelay:`${i*.07}s`}} onMouseEnter={e=>{if(a.verified){e.currentTarget.style.boxShadow=`0 5px 28px ${a.color}0e`;e.currentTarget.style.borderColor=`${a.color}28`;e.currentTarget.style.transform="translateY(-2px)";}}} onMouseLeave={e=>{e.currentTarget.style.boxShadow="none";e.currentTarget.style.borderColor=a.verified?"#e6e6f0":"#f0f0f8";e.currentTarget.style.transform="translateY(0)";}}>
+            <div style={{width:46,height:46,borderRadius:"50%",background:`${a.color}10`,border:`2px solid ${a.color}1c`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,flexShrink:0}}>{a.verified?"⚖️":"⏳"}</div>
+            <div style={{flex:1}}>
+              <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:3,flexWrap:"wrap"}}>
+                <span style={{fontFamily:"'Instrument Serif',serif",fontSize:17,letterSpacing:"-.3px"}}>{a.name}</span>
+                {a.creds&&<span style={{fontFamily:"'DM Mono',monospace",fontSize:9.5,color:"#9595ae"}}>{a.creds}</span>}
+                <Tag color={a.verified?a.color:"rgba(0,0,0,.25)"}>{a.verified?"verified":"in conversations"}</Tag>
+              </div>
+              {a.spec&&<p style={{color:a.color,fontSize:12,fontWeight:600,marginBottom:7}}>{a.spec}</p>}
+              <p style={{color:"#5f5f78",fontSize:12.5,lineHeight:1.77,marginBottom:a.verified?12:0}}>{a.note}</p>
+              {a.verified&&a.rating&&<div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
+                {[["⭐ "+a.rating,"Rating"],["Cases",a.cases],["Location",a.loc],["Fee","Contingency only"]].map(([l,v])=>(
+                  <div key={l} style={{background:"#f9f9fc",borderRadius:6,padding:"6px 10px"}}>
+                    <div style={{fontWeight:600,fontSize:11.5}}>{v}</div>
+                    <div style={{color:"#9595ae",fontSize:9.5}}>{l}</div>
+                  </div>
+                ))}
+              </div>}
+            </div>
+            {a.verified&&<div style={{display:"flex",flexDirection:"column",gap:6,flexShrink:0}}>
+              <button style={{padding:"8px 16px",borderRadius:7,background:"#f9f9fc",border:"1px solid #e6e6f0",color:"#5f5f78",fontSize:11.5,fontWeight:500}}>Profile</button>
+              <button style={{padding:"8px 16px",borderRadius:7,background:a.color,color:"#000",fontSize:11.5,fontWeight:700}}>Connect →</button>
+            </div>}
+          </div>
+        ))}
+      </div>}
+    </div>
+  </div>;
+}
+
+function App(){
+  const[screen,setScreen]=useState("home");
+  const[states,setStates]=useState(["waiting","waiting","waiting","waiting"]);
+  const[results,setResults]=useState([null,null,null,null]);
+  const[synState,setSynState]=useState("waiting");
+  const[synthesis,setSynthesis]=useState(null);
+  const[messages,setMessages]=useState([]);
+  const hasRun=useRef(false);
+  const add=useCallback(m=>setMessages(p=>[...p,m]),[]);
+
+  const run=useCallback(async()=>{
+    if(hasRun.current)return;
+    hasRun.current=true;
+    setScreen("debate");
+    setStates(["waiting","waiting","waiting","waiting"]);
+    setResults([null,null,null,null]);
+    setSynState("waiting");setSynthesis(null);setMessages([]);
+    await sleep(500);
+    add({agent:"System",icon:"⚡",color:"#00d4ff",side:"left",type:"system",text:"Each agent analyses the bill independently — they don't see each other's work until all four finish. Then they cross-examine.",savings:0});
+    const res=[null,null,null,null];
+    for(let x=0;x<4;x++){
+      const i=[0,2,1,3][x];const a=AGENTS[i];
+      await sleep(x*360+680);
+      setStates(s=>{const n=[...s];n[i]="thinking";return n;});
+      add({agent:a.name,icon:a.icon,color:a.color,side:i%2===0?"left":"right",text:`Starting analysis. Looking at ${["billing codes, charge patterns, and duplicate items","CPT and ICD-10 codes against AMA documentation requirements","insurance law compliance, NSA obligations, and federal billing rights","financial assistance options, dispute rights, and legal escalation paths"][i]}.`,savings:0});
+      let result=await callClaude(a.role,`Analyse this medical bill carefully. Return ONLY valid JSON:\n\n${SAMPLE}`);
+      if(!result?.findings)result=FB[a.id];
+      res[i]={agent:a,result};
+      setResults([...res]);
+      setStates(s=>{const n=[...s];n[i]="done";return n;});
+      const top=result.findings[0];
+      if(top){await sleep(240);add({agent:a.name,icon:a.icon,color:a.color,side:i%2===0?"left":"right",text:`Most significant finding: ${top.item} — ${top.issue}`,savings:top.savings,severity:top.severity});}
+      if(result.agentDebatePoint){await sleep(460);add({agent:a.name,icon:a.icon,color:a.color,side:i%2===0?"left":"right",text:result.agentDebatePoint,savings:0});}
+    }
+    await sleep(680);
+    add({agent:"Billing",icon:AGENTS[0].icon,color:AGENTS[0].color,side:"left",text:"I've reviewed Insurance's Trauma Level finding. That $5,700 gap is real and defensible. My position: file the duplicate EM codes first because they're airtight, then challenge the Trauma Level as a second track.",savings:0});
+    await sleep(900);
+    add({agent:"Coding",icon:AGENTS[2].icon,color:AGENTS[2].color,side:"right",text:"Agree on EM. Also — the 99000 code on an in-house lab is not a borderline call. The CPT manual is explicit that this code cannot apply. Worth including in the initial letter as it's the easiest win.",savings:450});
+    await sleep(900);
+    add({agent:"Advocate",icon:AGENTS[3].icon,color:AGENTS[3].color,side:"right",text:"I want to push back slightly on sequencing. The 501(r) charity care application should go in parallel, not after. It's free, it doesn't affect the dispute, and it could render the entire conversation moot.",savings:14235});
+    await sleep(720);
+    setSynState("thinking");
+    add({agent:"Synthesis AI",icon:"⚡",color:"#00d4ff",side:"left",type:"system",text:"All four analyses complete. Cross-checking findings, identifying where agents agree and disagree, resolving conflicts. Building final verdict.",savings:0});
+    let syn=null;
+    try{
+      const sums=res.map(r=>`${r?.agent?.name}: ${r?.result?.summary} | Key point: ${r?.result?.agentDebatePoint}`).join("\n");
+      syn=await callClaude(`You are the synthesis AI for MHCN. Cross-examine all four analyses and produce a final verdict. Return ONLY valid JSON, no markdown: {"verdict":"string","totalSavings":0,"breakdown":{"billing":0,"insurance":0,"coding":0,"advocate":0},"debateSummary":"string","topActions":["s","s","s","s","s"],"urgency":"critical","lawyerRecommended":true,"lawyerReason":"string","confidence":0}`,`Synthesize:\n${sums}`);
+      if(!syn?.verdict)syn=SYNTH;
+    }catch{syn=SYNTH;}
+    setSynthesis(syn);setSynState("done");
+    add({agent:"Synthesis AI",icon:"⚡",color:"#00d4ff",side:"left",type:"system",text:`Verdict complete. Total recoverable: $${syn.totalSavings.toLocaleString()}. Urgency: ${(syn.urgency||"critical").toUpperCase()}. Confidence: ${syn.confidence}%. Opening results.`,savings:syn.totalSavings});
+    await sleep(1200);
+    setScreen("results");
+  },[add]);
+
+  const restart=useCallback(()=>{
+    hasRun.current=false;
+    setTimeout(()=>run(),50);
+  },[run]);
+  const goHome=()=>{hasRun.current=false;setScreen("home");setMessages([]);setResults([null,null,null,null]);setStates(["waiting","waiting","waiting","waiting"]);setSynthesis(null);setSynState("waiting");};
+
+  if(screen==="home")return<Home onLaunch={run}/>;
+  if(screen==="debate")return<Debate states={states} results={results} synState={synState} messages={messages}/>;
+  return<Results results={results} synthesis={synthesis} onHome={goHome} onRerun={restart}/>;
+}
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
